@@ -10,10 +10,17 @@ state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/wallpaper"
 state_file="$state_dir/current"
 video_pid_file="$state_dir/mpvpaper.pid"
 thumb_dir="${XDG_CACHE_HOME:-$HOME/.cache}/wallpaper-thumbnails"
+video_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/wallpaper-videos"
 video_preview_second=1
+video_max_fps=30
 mpv_hwdec="${DOTFILES_MPV_HWDEC:-no}"
 awww_unit="dotfiles-awww-daemon.service"
 mpvpaper_unit="dotfiles-mpvpaper.service"
+prepare_unit="dotfiles-wallpaper-prepare.service"
+visibility_unit="dotfiles-wallpaper-visibility.service"
+mpv_ipc_socket="${XDG_RUNTIME_DIR:-/tmp}/dotfiles-mpvpaper.sock"
+self="$(realpath "${BASH_SOURCE[0]}")"
+visibility_watcher="$(dirname "$self")/wallpaper_visibility"
 
 if [ ! -d "$wallpaper_dir" ]; then
   printf 'Wallpaper directory does not exist: %s\n' "$wallpaper_dir" >&2
@@ -64,23 +71,40 @@ ensure_awww() {
 
 start_video_wallpaper() {
   local file="$1"
-  local opts="no-audio --hwdec=$mpv_hwdec --loop-file=inf --panscan=1.0 --video-unscaled=no --keepaspect=yes --start=$video_preview_second"
+  local opts="no-audio --hwdec=$mpv_hwdec --profile=fast --loop-file=inf --panscan=1.0 --video-unscaled=no --keepaspect=yes --start=$video_preview_second --input-ipc-server=$mpv_ipc_socket"
 
   if systemd_user_available; then
     systemctl --user stop "$mpvpaper_unit" >/dev/null 2>&1 || true
     systemctl --user reset-failed "$mpvpaper_unit" >/dev/null 2>&1 || true
-    if systemd-run --user --unit="${mpvpaper_unit%.service}" --collect --quiet mpvpaper -o "$opts" '*' "$file" >/dev/null 2>&1; then
+    if systemd-run --user --unit="${mpvpaper_unit%.service}" --collect --quiet mpvpaper -p -o "$opts" '*' "$file" >/dev/null 2>&1; then
       rm -f "$video_pid_file"
+      start_visibility_watcher
       return 0
     fi
   fi
 
-  mpvpaper -o "$opts" '*' "$file" >/dev/null 2>&1 &
+  mpvpaper -p -o "$opts" '*' "$file" >/dev/null 2>&1 &
   printf '%s\n' "$!" >"$video_pid_file"
+  start_visibility_watcher
+}
+
+# mpvpaper's own -p only pauses when the surface is fully hidden; on niri the
+# wallpaper stays "visible" in gaps behind tiled windows, so watch layout instead.
+start_visibility_watcher() {
+  [ -n "${NIRI_SOCKET:-}" ] && command -v niri >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 || return 0
+
+  if systemd_user_available; then
+    systemctl --user stop "$visibility_unit" >/dev/null 2>&1 || true
+    systemctl --user reset-failed "$visibility_unit" >/dev/null 2>&1 || true
+    systemd-run --user --unit="${visibility_unit%.service}" --collect --quiet --setenv=NIRI_SOCKET \
+      "$visibility_watcher" "$mpv_ipc_socket" >/dev/null 2>&1 && return 0
+  fi
+
+  start_detached "$visibility_watcher" "$mpv_ipc_socket"
 }
 
 stop_video_wallpaper() {
-  systemctl --user stop "$mpvpaper_unit" >/dev/null 2>&1 || true
+  systemctl --user stop "$visibility_unit" "$mpvpaper_unit" >/dev/null 2>&1 || true
   if [ -f "$video_pid_file" ]; then
     local pid
     pid=$(<"$video_pid_file")
@@ -89,6 +113,64 @@ stop_video_wallpaper() {
     fi
     rm -f "$video_pid_file"
   fi
+}
+
+# Largest output size reported by awww, e.g. 2560x1440.
+output_size() {
+  awww query 2>/dev/null | grep -oE ': [0-9]+x[0-9]+,' | tr -d ':, ' |
+    awk -Fx '$1 > w { w = $1 } $2 > h { h = $2 } END { if (w) print w "x" h }'
+}
+
+cached_video_for() {
+  local hash
+  hash=$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)
+  printf '%s/%s-%s.mp4\n' "$video_cache_dir" "$hash" "$2"
+}
+
+# Decoding and scaling 4K/60 sources every frame is what makes video
+# wallpapers expensive, so play a copy encoded at output size and <=30 fps.
+prepare_video() {
+  local file="$1" size="$2" cached="$3"
+  local w="${size%x*}" h="${size#*x}" fps filters tmp
+
+  fps=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$file" | awk -F/ '{ printf "%d", ($2 ? $1 / $2 : $1) }')
+  filters="scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h"
+  [ "${fps:-0}" -gt "$video_max_fps" ] && filters="$filters,fps=$video_max_fps"
+
+  mkdir -p "$video_cache_dir"
+  tmp="$cached.tmp.mp4"
+  ffmpeg -hide_banner -loglevel error -i "$file" -an -vf "$filters" \
+    -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -movflags +faststart -y "$tmp" &&
+    mv -f "$tmp" "$cached"
+  local status=$?
+  rm -f "$tmp"
+  return "$status"
+}
+
+start_video_prepare() {
+  if systemd_user_available; then
+    systemctl --user reset-failed "$prepare_unit" >/dev/null 2>&1 || true
+    systemd-run --user --unit="${prepare_unit%.service}" --collect --quiet nice -n 10 "$self" prepare-video "$1" >/dev/null 2>&1 && return 0
+  fi
+
+  start_detached nice -n 10 "$self" prepare-video "$1"
+}
+
+stop_video_prepare() {
+  systemctl --user stop "$prepare_unit" >/dev/null 2>&1 || true
+}
+
+# Background job: encode the cached copy, then play it if still selected.
+prepare_and_play_video() {
+  local file="$1" size cached
+  size=$(output_size)
+  [ -n "$size" ] || exit 1
+  cached=$(cached_video_for "$file" "$size")
+
+  notify-send "Wallpaper" "Preparing $(basename "$file") for $size" 2>/dev/null || true
+  prepare_video "$file" "$size" "$cached" || exit 1
+  [ "$(cat "$state_file" 2>/dev/null)" = "$file" ] || exit 0
+  start_video_wallpaper "$cached"
 }
 
 stop_image_wallpaper() {
@@ -143,6 +225,8 @@ choose_random() {
 apply_wallpaper() {
   local file="$1"
   mkdir -p "$state_dir"
+  printf '%s\n' "$file" >"$state_file"
+  stop_video_prepare
 
   if is_video "$file"; then
     if ! command -v mpvpaper >/dev/null 2>&1; then
@@ -153,26 +237,41 @@ apply_wallpaper() {
     local thumb=""
     thumb=$(thumbnail_for_video "$file" || true)
     stop_video_wallpaper
-    if [ -n "$thumb" ]; then
-      ensure_awww
-      awww img "$thumb" --transition-fps 30 --transition-type any --transition-duration 1.2
-      sleep 1.2
-    else
+    if [ -z "$thumb" ]; then
+      # No ffmpeg: nothing to preview or downscale with.
       stop_image_wallpaper
+      start_video_wallpaper "$file"
+      return 0
     fi
-    start_video_wallpaper "$file"
+
+    ensure_awww
+    awww img "$thumb" --transition-fps 30 --transition-type any --transition-duration 1.2
+
+    local size cached
+    size=$(output_size)
+    if [ -z "$size" ]; then
+      sleep 1.2
+      start_video_wallpaper "$file"
+      return 0
+    fi
+    cached=$(cached_video_for "$file" "$size")
+    if [ -f "$cached" ] && [ ! "$file" -nt "$cached" ]; then
+      sleep 1.2
+      start_video_wallpaper "$cached"
+    else
+      start_video_prepare "$file"
+    fi
   else
     stop_video_wallpaper
     ensure_awww
     awww img "$file" --transition-fps 30 --transition-type any --transition-duration 3
   fi
-
-  printf '%s\n' "$file" >"$state_file"
 }
 
 apply_color() {
   local hex="${1#\#}"
   mkdir -p "$state_dir"
+  stop_video_prepare
   stop_video_wallpaper
   ensure_awww
   awww clear "$hex"
@@ -198,6 +297,9 @@ case "${1:-restore}" in
     ;;
   random|awww|swww)
     apply_wallpaper "$(choose_random)"
+    ;;
+  prepare-video)
+    prepare_and_play_video "$2"
     ;;
   color:*)
     apply_color "${1#color:}"

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Pause the video wallpaper while nobody can see it (niri only).
+# Usage: wallpaper_visibility <mpv-ipc-socket>
+#
+# The wallpaper counts as visible when the overview is open or any output
+# shows a workspace without tiled windows. Otherwise only gaps show it, and
+# animating it costs a full-screen repaint per frame for nothing.
+set -euo pipefail
+
+sock="$1"
+state=""
+
+visible() {
+  niri msg -j overview-state | jq -e '.is_open' >/dev/null && return 0
+  jq -en --argjson ws "$(niri msg -j workspaces)" --argjson win "$(niri msg -j windows)" '
+    [$win[] | select(.is_floating | not) | .workspace_id] as $tiled
+    | any($ws[] | select(.is_active); .id as $id | ($tiled | index($id)) == null)
+  ' >/dev/null
+}
+
+apply() {
+  # mpv removes its IPC socket on exit; nothing left to control.
+  [ -S "$sock" ] || exit 0
+
+  local pause=true
+  visible && pause=false
+  [ "$pause" = "$state" ] && return 0
+
+  if printf '{"command":["set_property","pause",%s]}\n' "$pause" | socat - "UNIX-CONNECT:$sock" >/dev/null 2>&1; then
+    state="$pause"
+  fi
+}
+
+for _ in {1..50}; do
+  [ -S "$sock" ] && break
+  sleep 0.1
+done
+apply
+
+niri msg -j event-stream | while read -r _; do
+  # Coalesce event bursts (workspace switch, window open) into one check.
+  for _ in {1..20}; do read -r -t 0.15 _ || break; done
+  apply
+done

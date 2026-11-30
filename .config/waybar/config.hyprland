@@ -220,8 +220,10 @@
     "format": "{text}",
     "return-type": "json",
     "interval": 10,
+    "signal": 11,
     "exec": "~/.config/waybar/scripts/gpu",
-    "on-click": "alacritty -e amdgpu_top --dark",
+    "on-click": "~/.config/waybar/scripts/gpu --open",
+    "on-click-middle": "~/.config/waybar/scripts/gpu --next",
     "on-click-right": "~/.config/waybar/scripts/gpu --toggle",
     "tooltip": true
   },

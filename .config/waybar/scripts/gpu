@@ -1,33 +1,56 @@
 #!/bin/bash
 
-state_file="${XDG_CACHE_HOME:-$HOME/.cache}/waybar/gpu-mode"
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/waybar"
+state_file="$cache_dir/gpu-mode"
+card_file="$cache_dir/gpu-card"
+refresh_signal=11
 mode=usage
 [[ -r "$state_file" ]] && mode="$(<"$state_file")"
 
-if [[ "${1:-}" == "--toggle" ]]; then
-  if [[ "$mode" == temperatures ]]; then
-    mode=usage
-  else
-    mode=temperatures
-  fi
-  mkdir -p "${state_file%/*}"
-  printf '%s\n' "$mode" > "$state_file"
-  exit 0
+pci_slot() {
+  awk -F= '$1 == "PCI_SLOT_NAME" { print $2 }' "$1/uevent"
+}
+
+# AMD GPUs, largest VRAM (the discrete card) first; that one is the default.
+mapfile -t gpus < <(
+  for total_path in /sys/class/drm/card*/device/mem_info_vram_total; do
+    [[ -r "$total_path" ]] && printf '%s %s\n' "$(<"$total_path")" "${total_path%/mem_info_vram_total}"
+  done | sort -rn | cut -d' ' -f2
+)
+[[ "${#gpus[@]}" -gt 0 ]] || exit 0
+
+selected=0
+if [[ -r "$card_file" ]]; then
+  wanted="$(<"$card_file")"
+  for i in "${!gpus[@]}"; do
+    [[ "$(pci_slot "${gpus[$i]}")" == "$wanted" ]] && selected="$i"
+  done
 fi
+gpu="${gpus[$selected]}"
+pdev="$(pci_slot "$gpu")"
 
-gpu=
-total=0
-
-for total_path in /sys/class/drm/card*/device/mem_info_vram_total; do
-  [[ -r "$total_path" ]] || continue
-  candidate_total="$(<"$total_path")"
-  if (( candidate_total > total )); then
-    gpu="${total_path%/mem_info_vram_total}"
-    total="$candidate_total"
-  fi
-done
-
-[[ -n "$gpu" ]] || exit 0
+case "${1:-}" in
+  --toggle)
+    if [[ "$mode" == temperatures ]]; then
+      mode=usage
+    else
+      mode=temperatures
+    fi
+    mkdir -p "$cache_dir"
+    printf '%s\n' "$mode" > "$state_file"
+    pkill -RTMIN+"$refresh_signal" waybar 2>/dev/null || true
+    exit 0
+    ;;
+  --next)
+    mkdir -p "$cache_dir"
+    pci_slot "${gpus[$(((selected + 1) % ${#gpus[@]}))]}" > "$card_file"
+    pkill -RTMIN+"$refresh_signal" waybar 2>/dev/null || true
+    exit 0
+    ;;
+  --open)
+    exec alacritty -e amdgpu_top --dark --pci "$pdev"
+    ;;
+esac
 
 runtime_status="$(<"$gpu/power/runtime_status")"
 if [[ "$runtime_status" == suspended ]]; then
@@ -35,28 +58,113 @@ if [[ "$runtime_status" == suspended ]]; then
   exit 0
 fi
 
-usage="$(<"$gpu/gpu_busy_percent")"
-used="$(<"$gpu/mem_info_vram_used")"
-memory_usage="$(<"$gpu/mem_busy_percent")"
+busy_file="$cache_dir/gpu-busy-$pdev"
+
+# Sum of graphics engine time per DRM client on this GPU, from fdinfo.
+# gpu_busy_percent is an instant sample (on APUs mostly 0 or 100), so
+# load is the engine time spent between two runs divided by wall time.
+sample_engine_time() {
+  printf 'now %s\n' "$(date +%s%N)"
+  find /proc/[0-9]*/fd -maxdepth 1 -lname '/dev/dri/*' 2>/dev/null |
+    sed 's#/fd/#/fdinfo/#' |
+    xargs -r grep -sH -E '^(drm-pdev|drm-client-id|drm-engine-(gfx|render)):' |
+    awk -v pdev="$pdev" '
+      {
+        split($0, part, ":")
+        file = part[1]
+        key = part[2]
+        value = $2
+      }
+      key == "drm-pdev" { dev[file] = value; next }
+      key == "drm-client-id" { client[file] = value; next }
+      { busy[file] += value }
+      END {
+        for (file in client)
+          if (dev[file] == pdev && !(client[file] in seen)) {
+            seen[client[file]] = 1
+            print client[file], busy[file] + 0
+          }
+      }
+    '
+}
+
+current="$(sample_engine_time)"
+# A sample older than a few intervals (card was not shown) would average over
+# minutes; start a fresh one-second window instead.
+if [[ ! -r "$busy_file" || -n "$(find "$busy_file" -mmin +1 2>/dev/null)" ]]; then
+  mkdir -p "$cache_dir"
+  printf '%s\n' "$current" > "$busy_file"
+  sleep 1
+  current="$(sample_engine_time)"
+fi
+
+usage="$(awk '
+  NR == FNR { if ($1 == "now") start = $2; else previous[$1] = $2; next }
+  $1 == "now" { finish = $2; next }
+  { busy += $2 - ($1 in previous ? previous[$1] : 0) }
+  END {
+    usage = (finish > start) ? busy * 100 / (finish - start) : 0
+    if (usage < 0) usage = 0
+    if (usage > 100) usage = 100
+    printf "%.0f", usage
+  }
+' "$busy_file" <(printf '%s\n' "$current"))"
+printf '%s\n' "$current" > "$busy_file"
+
+read_sensor() {
+  [[ -r "$1" ]] && printf '%s' "$(<"$1")"
+}
+
 hwmon_paths=("$gpu"/hwmon/hwmon*)
 hwmon="${hwmon_paths[0]}"
-edge="$(<"$hwmon/temp1_input")"
-hotspot="$(<"$hwmon/temp2_input")"
-memory_temp="$(<"$hwmon/temp3_input")"
-power="$(<"$hwmon/power1_average")"
-power_cap="$(<"$hwmon/power1_cap")"
-core_clock="$(<"$hwmon/freq1_input")"
-memory_clock="$(<"$hwmon/freq2_input")"
-fan="$(<"$hwmon/fan1_input")"
+power="$(read_sensor "$hwmon/power1_average")"
+[[ -n "$power" ]] || power="$(read_sensor "$hwmon/power1_input")"
 
-awk -v mode="$mode" -v usage="$usage" -v used="$used" -v total="$total" -v memory_usage="$memory_usage" -v edge="$edge" -v hotspot="$hotspot" -v memory_temp="$memory_temp" -v power="$power" -v power_cap="$power_cap" -v core_clock="$core_clock" -v memory_clock="$memory_clock" -v fan="$fan" '
+awk \
+  -v mode="$mode" \
+  -v gpu_count="${#gpus[@]}" \
+  -v usage="$usage" \
+  -v name="$(lspci -s "$pdev" 2>/dev/null | sed -E 's/^[^:]*:[^:]*: //; s/ \(rev [^)]*\)$//; s/^.*\] //')" \
+  -v used="$(read_sensor "$gpu/mem_info_vram_used")" \
+  -v total="$(read_sensor "$gpu/mem_info_vram_total")" \
+  -v gtt_used="$(read_sensor "$gpu/mem_info_gtt_used")" \
+  -v edge="$(read_sensor "$hwmon/temp1_input")" \
+  -v hotspot="$(read_sensor "$hwmon/temp2_input")" \
+  -v memory_temp="$(read_sensor "$hwmon/temp3_input")" \
+  -v power="$power" \
+  -v power_cap="$(read_sensor "$hwmon/power1_cap")" \
+  -v core_clock="$(read_sensor "$hwmon/freq1_input")" \
+  -v memory_clock="$(read_sensor "$hwmon/freq2_input")" \
+  -v fan="$(read_sensor "$hwmon/fan1_input")" '
+  function line(text) { tooltip = tooltip (tooltip == "" ? "" : "\\n") text }
   BEGIN {
-    if (mode == "temperatures")
-      text = sprintf("󰢮 %d°C <span color='\''darkgray'\''>| %d°C</span>", edge / 1000, hotspot / 1000)
-    else
-      text = sprintf("󰢮 %d%% <span color='\''darkgray'\''>| %.1fG</span>", usage, used / 1073741824)
+    # Integrated GPUs have a small VRAM carve-out and live in GTT (system RAM).
+    memory = used + 0
+    if (total + 0 < 1073741824) memory += gtt_used
 
-    tooltip = sprintf("GPU: %d%%\\nVRAM: %.1f / %.1f GiB\\nMemory activity: %d%%\\nTemperature: %d°C\\nHotspot: %d°C\\nMemory temperature: %d°C\\nPower: %.0f / %.0f W\\nCore clock: %.0f MHz\\nMemory clock: %.0f MHz\\nFan: %d RPM", usage, used / 1073741824, total / 1073741824, memory_usage, edge / 1000, hotspot / 1000, memory_temp / 1000, power / 1000000, power_cap / 1000000, core_clock / 1000000, memory_clock / 1000000, fan)
+    if (mode == "temperatures")
+      text = (hotspot != "") \
+        ? sprintf("󰢮 %d°C <span color='\''darkgray'\''>| %d°C</span>", edge / 1000, hotspot / 1000) \
+        : sprintf("󰢮 %d°C", edge / 1000)
+    else
+      text = sprintf("󰢮 %d%% <span color='\''darkgray'\''>| %.1fG</span>", usage, memory / 1073741824)
+    if (gpu_count > 1 && total + 0 < 1073741824)
+      text = text " <span color='\''darkgray'\''>iGPU</span>"
+
+    if (name != "") line(name)
+    line(sprintf("GPU: %d%% (average since last update)", usage))
+    if (total + 0 < 1073741824)
+      line(sprintf("Memory: %.1f GiB (VRAM %.1f + GTT %.1f)", memory / 1073741824, used / 1073741824, gtt_used / 1073741824))
+    else
+      line(sprintf("VRAM: %.1f / %.1f GiB", used / 1073741824, total / 1073741824))
+    if (edge != "") line(sprintf("Temperature: %d°C", edge / 1000))
+    if (hotspot != "") line(sprintf("Hotspot: %d°C", hotspot / 1000))
+    if (memory_temp != "") line(sprintf("Memory temperature: %d°C", memory_temp / 1000))
+    # On APUs the PPT sensor covers the whole CPU package, not just graphics.
+    if (power != "") line(power_cap != "" ? sprintf("Power: %.0f / %.0f W", power / 1000000, power_cap / 1000000) : sprintf("Package power (CPU + GPU): %.0f W", power / 1000000))
+    if (core_clock != "") line(sprintf("Core clock: %.0f MHz", core_clock / 1000000))
+    if (memory_clock != "") line(sprintf("Memory clock: %.0f MHz", memory_clock / 1000000))
+    if (fan != "") line(sprintf("Fan: %d RPM", fan))
     printf "{\"text\":\"%s\",\"tooltip\":\"%s\"}\n", text, tooltip
   }
 '

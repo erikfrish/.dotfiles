@@ -379,6 +379,8 @@ Relevant scripts:
 ```
 
 Video thumbnails are generated with `ffmpeg`. Video wallpapers use `mpvpaper`; image wallpapers use `awww`.
+On first use a video is re-encoded once in the background to the output resolution at up to 30 fps (cached in `~/.cache/wallpaper-videos`).
+On Niri the video pauses while every output shows tiled windows and plays on an empty workspace or in the overview (`wallpaper_visibility`); elsewhere `mpvpaper -p` pauses it only when fully hidden.
 `DOTFILES_WALLPAPER_DIR` and `DOTFILES_MPV_HWDEC` can be overridden in `~/.config/dotfiles/machine.conf`; hardware decoding is disabled by default for stability on mixed-GPU Wayland sessions.
 
 ## Lock And Idle
