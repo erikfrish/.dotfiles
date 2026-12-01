@@ -16,7 +16,9 @@ output "eDP-1" {
 // between DP-3 and DP-4.
 output "Samsung Electric Company Odyssey G5 HK2X500523" {
     mode "2560x1440@164.833"
-    variable-refresh-rate
+    // Always-on VRR is the suspected cause of the VA panel dropping the signal
+    // (black screen ~1 s, DP re-link); enable it only for game windows (rules.kdl).
+    variable-refresh-rate on-demand=true
 }
 
 output "HDMI-A-2" {

@@ -57,3 +57,12 @@ window-rule {
     // min-width 320
     // min-height 180
 }
+
+// VRR only for games (see on-demand VRR in display.kdl): Proton/Steam games,
+// gamescope, and Wine games from Lutris/Heroic.
+window-rule {
+    match app-id=r#"^steam_app_"#
+    match app-id=r#"^gamescope$"#
+    match app-id=r#"(?i)\.exe$"#
+    variable-refresh-rate true
+}

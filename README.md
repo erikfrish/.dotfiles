@@ -395,7 +395,6 @@ wob.service
 swayosd.service
 swayidle.service
 clipboard-history.service
-herdr.service
 wallpaper.service
 stt-server.service
 yubikey-touch-notify.service
@@ -403,13 +402,11 @@ yubikey-touch-notify.service
 
 Both compositors import the Wayland environment before starting this target, Gammastep,
 and swaync. The dotfiles session services are tied to `graphical-session.target`
-and stop when the graphical session ends; Herdr remains persistent by design.
+and stop when the graphical session ends.
 
 YubiKey touch notifications use the packaged `yubikey-touch-detector` socket
 and `socat`, rather than an `ssh-keygen` wrapper. Install both dependencies
 before starting `yubikey-touch-notify.service`; see `notes/yubikey_pool.md`.
-
-The Herdr user service is started from this target only after the compositor imports the Wayland environment. Its drop-in skips the earlier `default.target` start, which otherwise leaves Herdr-spawned agents without `WAYLAND_DISPLAY` and breaks image paste.
 
 The update tray applet belongs to XDG autostart, not the shared service start
 command. The local `~/.config/autostart/arch-update-tray.desktop` override waits
