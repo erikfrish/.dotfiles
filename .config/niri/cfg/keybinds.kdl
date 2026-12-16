@@ -42,9 +42,10 @@ binds {
     Mod+W { spawn-sh "~/.config/themes/theme-switch menu"; }
     Mod+B { spawn-sh "systemctl --user restart waybar.service || ~/.config/waybar/scripts/statusbar"; }
     Mod+C { spawn-sh "~/.config/desktop/scripts/clipboard_history"; }
-    // Local Whisper dictation: press once to record, then again to transcribe
-    // Russian/English speech and type it into the focused app.
-    Mod+D hotkey-overlay-title="Toggle voice dictation" { spawn-sh "~/.config/desktop/scripts/dictation"; }
+    // Local Hex voice dictation: press once to record, then again to transcribe
+    // and paste into the focused app.
+    Mod+D hotkey-overlay-title="Toggle voice dictation" { spawn "hex" "dictation" "toggle"; }
+    Alt+Space hotkey-overlay-title="Toggle voice dictation" { spawn "hex" "dictation" "toggle"; }
 
     // -------------------------------------------------------------------------
     // Hardware Keys
