@@ -18,7 +18,8 @@ binds {
     // -------------------------------------------------------------------------
     // Launchers
     // -------------------------------------------------------------------------
-    Mod+I hotkey-overlay-title="Open VSCode" { spawn "code"; }
+    Mod+I hotkey-overlay-title="Open Tern" { spawn "tern"; }
+    Mod+Shift+I hotkey-overlay-title="Quick Tern" { spawn "tern" "quick"; }
     Mod+Z hotkey-overlay-title="Open Overview" { toggle-overview; }
     Mod+T hotkey-overlay-title="Open Terminal" { spawn "alacritty"; }
     Mod+E hotkey-overlay-title="Open Files" { spawn "nautilus"; }
